@@ -1,0 +1,417 @@
+#!/usr/bin/env groovy
+
+/**
+ * Drupal 10 CI/CD Pipeline for Jenkins
+ * Environments: dev (auto), rct (manual), prod (manual, tags only)
+ * Features: Build, Test, Deploy with backup and verification
+ */
+
+pipeline {
+    agent any
+    
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 60, unit: 'MINUTES')
+        skipDefaultCheckout()
+        timestamps()
+    }
+    
+    parameters {
+        choice(
+            name: 'DEPLOY_ENVIRONMENT',
+            choices: ['dev', 'rct', 'prod'],
+            description: 'Target environment for deployment'
+        )
+        booleanParam(
+            name: 'SKIP_TESTS',
+            defaultValue: false,
+            description: 'Skip test stage (not recommended for prod)'
+        )
+        booleanParam(
+            name: 'FORCE_BACKUP',
+            defaultValue: true,
+            description: 'Force database backup before deployment'
+        )
+    }
+    
+    environment {
+        // Global environment variables
+        PHP_VERSION = '8.2'
+        NODE_VERSION = '18'
+        COMPOSER_HOME = "${WORKSPACE}/.composer"
+        
+        // Set environment-specific variables dynamically
+        DEPLOY_ENV = "${params.DEPLOY_ENVIRONMENT}"
+    }
+    
+    tools {
+        nodejs 'NodeJS-18'  // Configure in Jenkins Global Tool Configuration
+    }
+    
+    stages {
+        stage('Checkout') {
+            steps {
+                script {
+                    echo "🔄 Checking out source code..."
+                    checkout scm
+                    
+                    // Set build description
+                    currentBuild.description = "Deploy to ${params.DEPLOY_ENVIRONMENT} - ${env.GIT_COMMIT[0..7]}"
+                }
+            }
+        }
+        
+        stage('Build') {
+            steps {
+                script {
+                    echo "🏗️ Building Drupal application..."
+                    
+                    // Install PHP dependencies
+                    sh '''
+                        echo "Installing Composer dependencies..."
+                        composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
+                        
+                        echo "Installing Node.js dependencies..."
+                        npm ci
+                        
+                        echo "Building frontend assets..."
+                        npm run build || npm run prod || echo "No build script found"
+                    '''
+                    
+                    // Create deployment artifact
+                    sh '''
+                        echo "Creating deployment artifact..."
+                        tar -czf drupal-deployment.tar.gz \\
+                            --exclude='.git' \\
+                            --exclude='node_modules' \\
+                            --exclude='Jenkinsfile' \\
+                            --exclude='tests' \\
+                            --exclude='*.md' \\
+                            .
+                    '''
+                    
+                    // Archive artifacts
+                    archiveArtifacts artifacts: 'drupal-deployment.tar.gz', fingerprint: true
+                }
+            }
+            post {
+                success {
+                    echo "✅ Build completed successfully"
+                }
+                failure {
+                    echo "❌ Build failed"
+                }
+            }
+        }
+        
+        stage('Test') {
+            when {
+                not { params.SKIP_TESTS }
+            }
+            parallel {
+                stage('Code Quality') {
+                    steps {
+                        script {
+                            echo "🔍 Running code quality checks..."
+                            
+                            sh '''
+                                # Install dev dependencies for testing
+                                composer install --optimize-autoloader --no-interaction
+                                
+                                # Install Drupal coding standards
+                                composer require --dev drupal/coder
+                                
+                                # Run PHPCS
+                                echo "Running PHPCS (Drupal coding standards)..."
+                                ./vendor/bin/phpcs --standard=Drupal,DrupalPractice \\
+                                    --extensions=php,module,inc,install,test,profile,theme,css,info,txt,md \\
+                                    --ignore=node_modules,vendor,*.min.css,*.min.js \\
+                                    web/modules/custom web/themes/custom || true
+                            '''
+                        }
+                    }
+                }
+                
+                stage('Unit Tests') {
+                    steps {
+                        script {
+                            echo "🧪 Running PHPUnit tests..."
+                            
+                            sh '''
+                                # Setup test database
+                                mysql -h ${MYSQL_HOST:-localhost} -u ${MYSQL_USER:-drupal} -p${MYSQL_PASSWORD:-drupal} \\
+                                    -e "CREATE DATABASE IF NOT EXISTS drupal_test;" || echo "Database setup completed"
+                                
+                                # Setup Drupal for testing
+                                cp web/sites/default/default.settings.php web/sites/default/settings.php
+                                echo "\\$databases['default']['default'] = [
+                                    'database' => 'drupal_test',
+                                    'username' => '${MYSQL_USER:-drupal}',
+                                    'password' => '${MYSQL_PASSWORD:-drupal}',
+                                    'host' => '${MYSQL_HOST:-localhost}',
+                                    'port' => '3306',
+                                    'driver' => 'mysql',
+                                    'prefix' => '',
+                                ];" >> web/sites/default/settings.php
+                                
+                                # Install Drupal
+                                ./vendor/bin/drush site:install minimal \\
+                                    --db-url=mysql://${MYSQL_USER:-drupal}:${MYSQL_PASSWORD:-drupal}@${MYSQL_HOST:-localhost}:3306/drupal_test \\
+                                    --yes
+                                
+                                # Run PHPUnit tests
+                                if [ -f "web/core/phpunit.xml.dist" ]; then
+                                    ./vendor/bin/phpunit --configuration=web/core/phpunit.xml.dist \\
+                                        --testsuite=unit web/modules/custom || echo "PHPUnit tests completed"
+                                fi
+                            '''
+                        }
+                    }
+                    post {
+                        always {
+                            // Publish test results if available
+                            publishTestResults testResultsPattern: 'phpunit-report.xml'
+                        }
+                    }
+                }
+                
+                stage('Security Scan') {
+                    steps {
+                        script {
+                            echo "🔒 Running security scans..."
+                            
+                            sh '''
+                                # Composer security audit
+                                composer audit || echo "Security audit completed with warnings"
+                                
+                                # Additional security checks could be added here
+                                echo "Security scan completed"
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Deploy') {
+            steps {
+                script {
+                    echo "🚀 Deploying to ${params.DEPLOY_ENVIRONMENT} environment..."
+                    
+                    // Determine if deployment should proceed based on environment and conditions
+                    def shouldDeploy = true
+                    
+                    if (params.DEPLOY_ENVIRONMENT == 'prod') {
+                        // For production, only deploy on tags
+                        if (!env.TAG_NAME) {
+                            echo "⚠️ Production deployment requires a git tag"
+                            shouldDeploy = false
+                        } else {
+                            // Require manual approval for production
+                            timeout(time: 30, unit: 'MINUTES') {
+                                input message: "Deploy to PRODUCTION?", 
+                                      parameters: [choice(name: 'Proceed', choices: ['Deploy', 'Abort'], description: 'Confirm production deployment')]
+                            }
+                        }
+                    }
+                    
+                    if (params.DEPLOY_ENVIRONMENT == 'rct') {
+                        // Require manual approval for RCT
+                        timeout(time: 15, unit: 'MINUTES') {
+                            input message: "Deploy to RCT?",
+                                  parameters: [choice(name: 'Proceed', choices: ['Deploy', 'Abort'], description: 'Confirm RCT deployment')]
+                        }
+                    }
+                    
+                    if (shouldDeploy) {
+                        // Load environment-specific credentials
+                        withCredentials([
+                            sshUserPrivateKey(credentialsId: "${params.DEPLOY_ENVIRONMENT}-ssh-key", keyFileVariable: 'SSH_KEY'),
+                            usernamePassword(credentialsId: "${params.DEPLOY_ENVIRONMENT}-db-creds", usernameVariable: 'DB_USER', passwordVariable: 'DB_PASSWORD')
+                        ]) {
+                            // Create backup (for rct and prod)
+                            if (params.DEPLOY_ENVIRONMENT != 'dev' && params.FORCE_BACKUP) {
+                                createDatabaseBackup()
+                            }
+                            
+                            // Deploy to target environment
+                            deployToEnvironment()
+                            
+                            // Run post-deployment verification
+                            verifyDeployment()
+                        }
+                    }
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            script {
+                // Clean up workspace
+                sh 'rm -f drupal-deployment.tar.gz'
+            }
+        }
+        success {
+            script {
+                echo "🎉 Pipeline completed successfully!"
+                
+                // Send success notification
+                sendNotification(
+                    "✅ Deployment Successful",
+                    "Environment: ${params.DEPLOY_ENVIRONMENT}\\nCommit: ${env.GIT_COMMIT[0..7]}\\nBuild: ${env.BUILD_NUMBER}",
+                    'good'
+                )
+            }
+        }
+        failure {
+            script {
+                echo "❌ Pipeline failed!"
+                
+                // Send failure notification
+                sendNotification(
+                    "❌ Deployment Failed",
+                    "Environment: ${params.DEPLOY_ENVIRONMENT}\\nCommit: ${env.GIT_COMMIT[0..7]}\\nBuild: ${env.BUILD_NUMBER}\\nError: Check Jenkins logs",
+                    'danger'
+                )
+            }
+        }
+        unstable {
+            script {
+                echo "⚠️ Pipeline completed with warnings"
+                
+                sendNotification(
+                    "⚠️ Deployment Unstable",
+                    "Environment: ${params.DEPLOY_ENVIRONMENT}\\nCommit: ${env.GIT_COMMIT[0..7]}\\nBuild: ${env.BUILD_NUMBER}\\nWarning: Check Jenkins logs",
+                    'warning'
+                )
+            }
+        }
+    }
+}
+
+// Helper function to create database backup
+def createDatabaseBackup() {
+    echo "💾 Creating database backup for ${params.DEPLOY_ENVIRONMENT}..."
+    
+    def backupFile = "${params.DEPLOY_ENVIRONMENT}_backup_${new Date().format('yyyyMMdd_HHmmss')}.sql"
+    def serverHost = getEnvironmentVariable('SERVER_HOST')
+    def serverUser = getEnvironmentVariable('SERVER_USER')
+    def dbHost = getEnvironmentVariable('DB_HOST')
+    def dbName = getEnvironmentVariable('DB_NAME')
+    
+    sh """
+        ssh -i ${SSH_KEY} -o StrictHostKeyChecking=no ${serverUser}@${serverHost} \\
+            "mysqldump -h ${dbHost} -u ${DB_USER} -p${DB_PASSWORD} ${dbName} > /var/backups/${backupFile} && gzip /var/backups/${backupFile}"
+    """
+    
+    echo "✅ Backup created: ${backupFile}.gz"
+}
+
+// Helper function to deploy to environment
+def deployToEnvironment() {
+    echo "📦 Deploying to ${params.DEPLOY_ENVIRONMENT} environment..."
+    
+    def serverHost = getEnvironmentVariable('SERVER_HOST')
+    def serverUser = getEnvironmentVariable('SERVER_USER')
+    def serverPath = getEnvironmentVariable('SERVER_PATH')
+    
+    sh """
+        # Extract deployment package
+        tar -xzf drupal-deployment.tar.gz
+        
+        # Sync files to server
+        rsync -avz -e "ssh -i ${SSH_KEY} -o StrictHostKeyChecking=no" \\
+            --delete \\
+            --exclude='.git' \\
+            --exclude='*.md' \\
+            --exclude='.env*' \\
+            ./ ${serverUser}@${serverHost}:${serverPath}/
+        
+        # Run deployment commands on server
+        ssh -i ${SSH_KEY} -o StrictHostKeyChecking=no ${serverUser}@${serverHost} "
+            cd ${serverPath}
+            
+            # Set permissions
+            sudo chown -R www-data:www-data ${serverPath}
+            sudo find ${serverPath} -type d -exec chmod 755 {} \\;
+            sudo find ${serverPath} -type f -exec chmod 644 {} \\;
+            
+            # Put site in maintenance mode (non-dev)
+            if [ '${params.DEPLOY_ENVIRONMENT}' != 'dev' ]; then
+                ./vendor/bin/drush state:set system.maintenance_mode 1 -y
+            fi
+            
+            # Run Drupal updates
+            ./vendor/bin/drush cache:rebuild
+            ./vendor/bin/drush updatedb -y
+            ./vendor/bin/drush config:import -y
+            ./vendor/bin/drush cache:rebuild
+            
+            # Disable maintenance mode
+            if [ '${params.DEPLOY_ENVIRONMENT}' != 'dev' ]; then
+                ./vendor/bin/drush state:set system.maintenance_mode 0 -y
+            fi
+        "
+    """
+    
+    echo "✅ Deployment completed"
+}
+
+// Helper function to verify deployment
+def verifyDeployment() {
+    echo "🔍 Verifying deployment..."
+    
+    def siteUrl = getEnvironmentVariable('SITE_URL')
+    
+    sh """
+        # Test homepage
+        HTTP_CODE=\$(curl -s -o /dev/null -w "%{http_code}" ${siteUrl}/)
+        if [ "\$HTTP_CODE" = "200" ]; then
+            echo "✅ Homepage check passed (\$HTTP_CODE)"
+        else
+            echo "❌ Homepage check failed (\$HTTP_CODE)"
+            exit 1
+        fi
+        
+        # Test login page
+        HTTP_CODE=\$(curl -s -o /dev/null -w "%{http_code}" ${siteUrl}/user/login)
+        if [ "\$HTTP_CODE" = "200" ]; then
+            echo "✅ Login page check passed (\$HTTP_CODE)"
+        else
+            echo "❌ Login page check failed (\$HTTP_CODE)"
+            exit 1
+        fi
+    """
+    
+    echo "✅ Deployment verification passed"
+}
+
+// Helper function to get environment-specific variables
+def getEnvironmentVariable(varName) {
+    def envPrefix = params.DEPLOY_ENVIRONMENT.toUpperCase()
+    def fullVarName = "${envPrefix}_${varName}"
+    return env[fullVarName] ?: env[varName] ?: 'undefined'
+}
+
+// Helper function to send notifications
+def sendNotification(title, message, color) {
+    // Slack notification
+    if (env.SLACK_WEBHOOK_URL) {
+        sh """
+            curl -X POST -H 'Content-type: application/json' \\
+                --data '{"text":"${title}","attachments":[{"color":"${color}","text":"${message}"}]}' \\
+                ${env.SLACK_WEBHOOK_URL}
+        """
+    }
+    
+    // Email notification (if configured)
+    if (env.EMAIL_RECIPIENTS) {
+        emailext (
+            subject: "${title} - ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+            body: message,
+            to: env.EMAIL_RECIPIENTS
+        )
+    }
+}

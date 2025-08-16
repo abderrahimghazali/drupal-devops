@@ -1,0 +1,72 @@
+version: 0.0
+# AWS CodeDeploy AppSpec for Drupal 10 deployment
+# Defines deployment lifecycle hooks and file operations
+
+os: linux
+files:
+  # Extract deployment package to web root
+  - source: /
+    destination: /var/www/drupal
+    overwrite: yes
+    
+permissions:
+  # Set proper permissions for Drupal files
+  - object: /var/www/drupal
+    owner: www-data
+    group: www-data
+    mode: 755
+    type:
+      - directory
+      
+  - object: /var/www/drupal
+    owner: www-data
+    group: www-data  
+    mode: 644
+    type:
+      - file
+      
+  # Drupal specific permission requirements
+  - object: /var/www/drupal/web/sites/default/files
+    owner: www-data
+    group: www-data
+    mode: 755
+    type:
+      - directory
+      
+  - object: /var/www/drupal/web/sites/default/settings.php
+    owner: www-data
+    group: www-data
+    mode: 644
+    type:
+      - file
+
+hooks:
+  # Stop application before deployment
+  ApplicationStop:
+    - location: scripts/stop_application.sh
+      timeout: 300
+      runas: root
+      
+  # Download and install dependencies  
+  BeforeInstall:
+    - location: scripts/before_install.sh
+      timeout: 600
+      runas: root
+      
+  # Install/update application
+  AfterInstall:
+    - location: scripts/after_install.sh
+      timeout: 900
+      runas: www-data
+      
+  # Start application services
+  ApplicationStart:
+    - location: scripts/start_application.sh
+      timeout: 300
+      runas: root
+      
+  # Validate deployment success
+  ValidateService:
+    - location: scripts/validate_service.sh
+      timeout: 300
+      runas: root

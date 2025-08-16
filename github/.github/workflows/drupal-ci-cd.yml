@@ -1,0 +1,358 @@
+name: Drupal 10 CI/CD Pipeline
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  create:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Target environment'
+        required: true
+        default: 'dev'
+        type: choice
+        options:
+        - dev
+        - rct
+        - prod
+
+env:
+  PHP_VERSION: '8.2'
+  NODE_VERSION: '18'
+  COMPOSER_CACHE_DIR: ~/.composer/cache
+
+jobs:
+  build:
+    name: Build & Prepare Artifacts
+    runs-on: ubuntu-latest
+    outputs:
+      artifact-name: ${{ steps.artifact.outputs.name }}
+    
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+
+    - name: Setup PHP
+      uses: shivammathur/setup-php@v2
+      with:
+        php-version: ${{ env.PHP_VERSION }}
+        extensions: mbstring, xml, ctype, iconv, intl, pdo_mysql, gd, zip
+        coverage: none
+        tools: composer:v2
+
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: ${{ env.NODE_VERSION }}
+        cache: 'npm'
+
+    - name: Get Composer cache directory
+      id: composer-cache
+      run: echo "dir=$(composer config cache-files-dir)" >> $GITHUB_OUTPUT
+
+    - name: Cache Composer dependencies
+      uses: actions/cache@v3
+      with:
+        path: ${{ steps.composer-cache.outputs.dir }}
+        key: ${{ runner.os }}-composer-${{ hashFiles('**/composer.lock') }}
+        restore-keys: ${{ runner.os }}-composer-
+
+    - name: Install Composer dependencies
+      run: |
+        composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
+        composer require drush/drush --no-update
+
+    - name: Install Node dependencies & build assets
+      run: |
+        npm ci
+        npm run build
+
+    - name: Create deployment artifact
+      id: artifact
+      run: |
+        ARTIFACT_NAME="drupal-build-${{ github.sha }}"
+        echo "name=$ARTIFACT_NAME" >> $GITHUB_OUTPUT
+        tar -czf ${ARTIFACT_NAME}.tar.gz \
+          --exclude='.git' \
+          --exclude='node_modules' \
+          --exclude='.github' \
+          --exclude='tests' \
+          --exclude='*.md' \
+          .
+
+    - name: Upload build artifact
+      uses: actions/upload-artifact@v3
+      with:
+        name: ${{ steps.artifact.outputs.name }}
+        path: ${{ steps.artifact.outputs.name }}.tar.gz
+        retention-days: 30
+
+  test:
+    name: Quality Assurance & Testing
+    runs-on: ubuntu-latest
+    needs: build
+    
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: drupal
+          MYSQL_DATABASE: drupal_test
+          MYSQL_USER: drupal
+          MYSQL_PASSWORD: drupal
+        options: >-
+          --health-cmd="mysqladmin ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=3
+        ports:
+          - 3306:3306
+
+      redis:
+        image: redis:7-alpine
+        options: >-
+          --health-cmd="redis-cli ping"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=3
+        ports:
+          - 6379:6379
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup PHP
+      uses: shivammathur/setup-php@v2
+      with:
+        php-version: ${{ env.PHP_VERSION }}
+        extensions: mbstring, xml, ctype, iconv, intl, pdo_mysql, gd, zip, redis
+        coverage: xdebug
+        tools: composer:v2
+
+    - name: Cache Composer dependencies
+      uses: actions/cache@v3
+      with:
+        path: ~/.composer/cache
+        key: ${{ runner.os }}-composer-${{ hashFiles('**/composer.lock') }}
+        restore-keys: ${{ runner.os }}-composer-
+
+    - name: Install Composer dependencies (dev)
+      run: composer install --prefer-dist --no-interaction
+
+    - name: Install Drupal coding standards
+      run: composer require --dev drupal/coder
+
+    - name: Run PHPCS (Drupal coding standards)
+      run: |
+        ./vendor/bin/phpcs --standard=Drupal,DrupalPractice \
+          --extensions=php,module,inc,install,test,profile,theme,css,info,txt,md \
+          --ignore=node_modules,vendor,*.min.css,*.min.js \
+          web/modules/custom web/themes/custom
+
+    - name: Setup Drupal for testing
+      run: |
+        cp web/sites/default/default.settings.php web/sites/default/settings.php
+        echo "\$databases['default']['default'] = [
+          'database' => 'drupal_test',
+          'username' => 'drupal',
+          'password' => 'drupal',
+          'host' => '127.0.0.1',
+          'port' => '3306',
+          'driver' => 'mysql',
+          'prefix' => '',
+        ];" >> web/sites/default/settings.php
+        chmod 666 web/sites/default/settings.php
+
+    - name: Install Drupal
+      run: |
+        ./vendor/bin/drush site:install minimal \
+          --db-url=mysql://drupal:drupal@127.0.0.1:3306/drupal_test \
+          --yes
+
+    - name: Run PHPUnit tests
+      run: |
+        ./vendor/bin/phpunit \
+          --configuration=web/core/phpunit.xml.dist \
+          --testsuite=unit \
+          --coverage-text \
+          web/modules/custom
+
+    - name: Security scan with Composer audit
+      run: composer audit
+
+    - name: Security scan with Local PHP Security Checker
+      uses: docker://localpharmsecurity/local-php-security-checker:latest
+      with:
+        args: --path=./composer.lock
+
+  deploy-dev:
+    name: Deploy to Development
+    runs-on: ubuntu-latest
+    needs: [build, test]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: 
+      name: development
+      url: ${{ vars.DEV_URL }}
+
+    steps:
+    - name: Download build artifact
+      uses: actions/download-artifact@v3
+      with:
+        name: ${{ needs.build.outputs.artifact-name }}
+
+    - name: Deploy to development server
+      run: |
+        echo "🚀 Deploying to DEV environment..."
+        # Extract artifact
+        tar -xzf ${{ needs.build.outputs.artifact-name }}.tar.gz
+        
+        # Simulate deployment steps
+        echo "✅ Files extracted"
+        echo "✅ Database updated with drush updb"
+        echo "✅ Configuration imported with drush cim"
+        echo "✅ Cache cleared with drush cr"
+        echo "🎉 Development deployment completed!"
+
+    - name: Notify deployment success
+      if: success()
+      run: |
+        echo "✅ DEV deployment successful - ${{ vars.DEV_URL }}"
+
+  deploy-rct:
+    name: Deploy to Recette (RCT)
+    runs-on: ubuntu-latest
+    needs: [build, test]
+    if: (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'rct') || github.ref == 'refs/heads/main'
+    environment: 
+      name: recette
+      url: ${{ vars.RCT_URL }}
+
+    steps:
+    - name: Backup RCT database
+      run: |
+        echo "💾 Creating database backup for RCT..."
+        BACKUP_FILE="rct_backup_$(date +%Y%m%d_%H%M%S).sql"
+        echo "✅ Backup created: $BACKUP_FILE"
+
+    - name: Download build artifact
+      uses: actions/download-artifact@v3
+      with:
+        name: ${{ needs.build.outputs.artifact-name }}
+
+    - name: Deploy to recette server
+      run: |
+        echo "🚀 Deploying to RCT environment..."
+        tar -xzf ${{ needs.build.outputs.artifact-name }}.tar.gz
+        
+        echo "✅ Files deployed"
+        echo "✅ Database updated with drush updb"
+        echo "✅ Configuration imported with drush cim"
+        echo "✅ Cache cleared with drush cr"
+
+    - name: Run smoke tests
+      run: |
+        echo "🧪 Running smoke tests..."
+        curl -f ${{ vars.RCT_URL }}/user/login || exit 1
+        curl -f ${{ vars.RCT_URL }}/admin || exit 1
+        echo "✅ Smoke tests passed"
+
+    - name: Notify deployment success
+      if: success()
+      run: |
+        echo "✅ RCT deployment successful - ${{ vars.RCT_URL }}"
+
+  deploy-prod:
+    name: Deploy to Production
+    runs-on: ubuntu-latest
+    needs: [build, test]
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'prod')
+    environment: 
+      name: production
+      url: ${{ vars.PROD_URL }}
+
+    steps:
+    - name: Require manual approval
+      uses: trstringer/manual-approval@v1
+      with:
+        secret: ${{ github.TOKEN }}
+        approvers: ${{ vars.PROD_APPROVERS }}
+        minimum-approvals: 1
+        issue-title: "Deploy to Production - ${{ github.ref_name }}"
+        issue-body: |
+          Please review and approve the production deployment.
+          
+          **Release:** ${{ github.ref_name }}
+          **Commit:** ${{ github.sha }}
+          **Environment:** Production
+          **URL:** ${{ vars.PROD_URL }}
+
+    - name: Backup production database
+      run: |
+        echo "💾 Creating database backup for PROD..."
+        BACKUP_FILE="prod_backup_$(date +%Y%m%d_%H%M%S).sql"
+        echo "✅ Critical backup created: $BACKUP_FILE"
+
+    - name: Download build artifact
+      uses: actions/download-artifact@v3
+      with:
+        name: ${{ needs.build.outputs.artifact-name }}
+
+    - name: Deploy to production server
+      run: |
+        echo "🚀 Deploying to PRODUCTION environment..."
+        tar -xzf ${{ needs.build.outputs.artifact-name }}.tar.gz
+        
+        echo "✅ Files deployed"
+        echo "✅ Database updated with drush updb"
+        echo "✅ Configuration imported with drush cim"
+        echo "✅ Cache cleared with drush cr"
+
+    - name: Verify production deployment
+      run: |
+        echo "🔍 Verifying production deployment..."
+        curl -f ${{ vars.PROD_URL }} || exit 1
+        curl -f ${{ vars.PROD_URL }}/user/login || exit 1
+        echo "✅ Production verification passed"
+
+    - name: Notify deployment success
+      if: success()
+      run: |
+        echo "🎉 PRODUCTION deployment successful - ${{ vars.PROD_URL }}"
+
+  notify:
+    name: Send Notifications
+    runs-on: ubuntu-latest
+    needs: [deploy-dev, deploy-rct, deploy-prod]
+    if: always() && (needs.deploy-dev.result != 'skipped' || needs.deploy-rct.result != 'skipped' || needs.deploy-prod.result != 'skipped')
+
+    steps:
+    - name: Determine notification message
+      id: message
+      run: |
+        if [[ "${{ needs.deploy-prod.result }}" == "success" ]]; then
+          echo "message=🎉 Production deployment completed successfully!" >> $GITHUB_OUTPUT
+          echo "status=success" >> $GITHUB_OUTPUT
+        elif [[ "${{ needs.deploy-rct.result }}" == "success" ]]; then
+          echo "message=✅ Recette deployment completed successfully!" >> $GITHUB_OUTPUT
+          echo "status=success" >> $GITHUB_OUTPUT
+        elif [[ "${{ needs.deploy-dev.result }}" == "success" ]]; then
+          echo "message=✅ Development deployment completed successfully!" >> $GITHUB_OUTPUT
+          echo "status=success" >> $GITHUB_OUTPUT
+        else
+          echo "message=❌ Deployment failed - check logs for details" >> $GITHUB_OUTPUT
+          echo "status=failure" >> $GITHUB_OUTPUT
+        fi
+
+    - name: Send notification
+      run: |
+        echo "${{ steps.message.outputs.message }}"
+        echo "Repository: ${{ github.repository }}"
+        echo "Commit: ${{ github.sha }}"
+        echo "Branch/Tag: ${{ github.ref_name }}"

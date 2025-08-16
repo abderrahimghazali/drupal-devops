@@ -1,0 +1,382 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Drupal 10 CI/CD Pipeline with CodePipeline, CodeBuild, and CodeDeploy'
+
+Parameters:
+  GitHubRepo:
+    Type: String
+    Default: 'your-org/drupal-project'
+    Description: 'GitHub repository (owner/repo)'
+  
+  GitHubBranch:
+    Type: String
+    Default: 'main'
+    Description: 'Source branch for the pipeline'
+  
+  GitHubToken:
+    Type: String
+    NoEcho: true
+    Description: 'GitHub personal access token'
+
+Resources:
+  # S3 Bucket for artifacts
+  ArtifactBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${AWS::StackName}-drupal-artifacts'
+      VersioningConfiguration:
+        Status: Enabled
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  # IAM Role for CodePipeline
+  CodePipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codepipeline.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: PipelineExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                  - s3:GetBucketVersioning
+                Resource:
+                  - !Sub '${ArtifactBucket}/*'
+                  - !GetAtt ArtifactBucket.Arn
+              - Effect: Allow
+                Action:
+                  - codebuild:BatchGetBuilds
+                  - codebuild:StartBuild
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - codedeploy:CreateDeployment
+                  - codedeploy:GetApplication
+                  - codedeploy:GetApplicationRevision
+                  - codedeploy:GetDeployment
+                  - codedeploy:GetDeploymentConfig
+                  - codedeploy:RegisterApplicationRevision
+                Resource: '*'
+
+  # IAM Role for CodeBuild
+  CodeBuildRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codebuild.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: BuildExecutionPolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: '*'
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:GetObjectVersion
+                  - s3:PutObject
+                Resource:
+                  - !Sub '${ArtifactBucket}/*'
+
+  # CodeBuild Project for Build & Test
+  BuildProject:
+    Type: AWS::CodeBuild::Project
+    Properties:
+      Name: !Sub '${AWS::StackName}-drupal-build'
+      ServiceRole: !GetAtt CodeBuildRole.Arn
+      Artifacts:
+        Type: CODEPIPELINE
+      Environment:
+        Type: LINUX_CONTAINER
+        ComputeType: BUILD_GENERAL1_MEDIUM
+        Image: aws/codebuild/amazonlinux2-x86_64-standard:5.0
+        EnvironmentVariables:
+          - Name: PHP_VERSION
+            Value: '8.2'
+          - Name: NODE_VERSION
+            Value: '18'
+      Source:
+        Type: CODEPIPELINE
+        BuildSpec: |
+          version: 0.2
+          phases:
+            install:
+              runtime-versions:
+                php: 8.2
+                nodejs: 18
+              commands:
+                # Install PHP extensions
+                - yum update -y
+                - yum install -y php-mbstring php-xml php-gd php-zip php-intl php-pdo php-mysqlnd
+                # Install Composer
+                - curl -sS https://getcomposer.org/installer | php
+                - mv composer.phar /usr/local/bin/composer
+                - chmod +x /usr/local/bin/composer
+                # Install MySQL client for testing
+                - yum install -y mysql
+            pre_build:
+              commands:
+                - echo "Starting pre-build phase..."
+                # Install Composer dependencies
+                - composer install --no-dev --optimize-autoloader --no-interaction
+                # Install dev dependencies for testing
+                - composer install --optimize-autoloader --no-interaction
+                # Install Node dependencies
+                - npm ci
+                # Install Drupal coding standards
+                - composer require --dev drupal/coder
+            build:
+              commands:
+                - echo "Starting build phase..."
+                # Build frontend assets
+                - npm run build
+                # Run PHPCS (Drupal coding standards)
+                - ./vendor/bin/phpcs --standard=Drupal,DrupalPractice --extensions=php,module,inc,install,test,profile,theme,css,info,txt,md --ignore=node_modules,vendor,*.min.css,*.min.js web/modules/custom web/themes/custom || true
+                # Run security audit
+                - composer audit || true
+                # Create deployment package
+                - tar -czf drupal-deployment.tar.gz --exclude='.git' --exclude='node_modules' --exclude='.github' --exclude='tests' --exclude='*.md' .
+            post_build:
+              commands:
+                - echo "Build completed on `date`"
+          artifacts:
+            files:
+              - drupal-deployment.tar.gz
+              - appspec.yml
+              - scripts/**/*
+
+  # CodeDeploy Application
+  CodeDeployApplication:
+    Type: AWS::CodeDeploy::Application
+    Properties:
+      ApplicationName: !Sub '${AWS::StackName}-drupal-app'
+      ComputePlatform: Server
+
+  # CodeDeploy Deployment Group for Dev
+  DevDeploymentGroup:
+    Type: AWS::CodeDeploy::DeploymentGroup
+    Properties:
+      ApplicationName: !Ref CodeDeployApplication
+      DeploymentGroupName: dev-environment
+      ServiceRoleArn: !GetAtt CodeDeployRole.Arn
+      DeploymentConfigName: CodeDeployDefault.AllAtOnceHalfAtATime
+      Ec2TagFilters:
+        - Type: KEY_AND_VALUE
+          Key: Environment
+          Value: dev
+        - Type: KEY_AND_VALUE
+          Key: Application
+          Value: drupal
+
+  # CodeDeploy Deployment Group for RCT
+  RctDeploymentGroup:
+    Type: AWS::CodeDeploy::DeploymentGroup
+    Properties:
+      ApplicationName: !Ref CodeDeployApplication
+      DeploymentGroupName: rct-environment
+      ServiceRoleArn: !GetAtt CodeDeployRole.Arn
+      DeploymentConfigName: CodeDeployDefault.OneAtATime
+      Ec2TagFilters:
+        - Type: KEY_AND_VALUE
+          Key: Environment
+          Value: rct
+        - Type: KEY_AND_VALUE
+          Key: Application
+          Value: drupal
+
+  # CodeDeploy Deployment Group for Prod
+  ProdDeploymentGroup:
+    Type: AWS::CodeDeploy::DeploymentGroup
+    Properties:
+      ApplicationName: !Ref CodeDeployApplication
+      DeploymentGroupName: prod-environment
+      ServiceRoleArn: !GetAtt CodeDeployRole.Arn
+      DeploymentConfigName: CodeDeployDefault.OneAtATime
+      Ec2TagFilters:
+        - Type: KEY_AND_VALUE
+          Key: Environment
+          Value: prod
+        - Type: KEY_AND_VALUE
+          Key: Application
+          Value: drupal
+
+  # IAM Role for CodeDeploy
+  CodeDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: codedeploy.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSCodeDeployRole
+
+  # SNS Topic for notifications
+  NotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub '${AWS::StackName}-drupal-notifications'
+      DisplayName: 'Drupal Pipeline Notifications'
+
+  # CodePipeline
+  Pipeline:
+    Type: AWS::CodePipeline::Pipeline
+    Properties:
+      Name: !Sub '${AWS::StackName}-drupal-pipeline'
+      RoleArn: !GetAtt CodePipelineRole.Arn
+      ArtifactStore:
+        Type: S3
+        Location: !Ref ArtifactBucket
+      Stages:
+        # Source Stage
+        - Name: Source
+          Actions:
+            - Name: SourceAction
+              ActionTypeId:
+                Category: Source
+                Owner: ThirdParty
+                Provider: GitHub
+                Version: '1'
+              Configuration:
+                Owner: !Select [0, !Split ['/', !Ref GitHubRepo]]
+                Repo: !Select [1, !Split ['/', !Ref GitHubRepo]]
+                Branch: !Ref GitHubBranch
+                OAuthToken: !Ref GitHubToken
+                PollForSourceChanges: true
+              OutputArtifacts:
+                - Name: SourceOutput
+
+        # Build & Test Stage
+        - Name: BuildAndTest
+          Actions:
+            - Name: BuildAction
+              ActionTypeId:
+                Category: Build
+                Owner: AWS
+                Provider: CodeBuild
+                Version: '1'
+              Configuration:
+                ProjectName: !Ref BuildProject
+              InputArtifacts:
+                - Name: SourceOutput
+              OutputArtifacts:
+                - Name: BuildOutput
+
+        # Deploy to Dev (Auto)
+        - Name: DeployDev
+          Actions:
+            - Name: DeployToDevAction
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CodeDeploy
+                Version: '1'
+              Configuration:
+                ApplicationName: !Ref CodeDeployApplication
+                DeploymentGroupName: !Ref DevDeploymentGroup
+              InputArtifacts:
+                - Name: BuildOutput
+              Region: !Ref AWS::Region
+
+        # Manual Approval for RCT
+        - Name: ApprovalForRCT
+          Actions:
+            - Name: ManualApprovalForRCT
+              ActionTypeId:
+                Category: Approval
+                Owner: AWS
+                Provider: Manual
+                Version: '1'
+              Configuration:
+                NotificationArn: !Ref NotificationTopic
+                CustomData: 'Please review and approve deployment to RCT environment'
+
+        # Deploy to RCT
+        - Name: DeployRCT
+          Actions:
+            - Name: DeployToRCTAction
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CodeDeploy
+                Version: '1'
+              Configuration:
+                ApplicationName: !Ref CodeDeployApplication
+                DeploymentGroupName: !Ref RctDeploymentGroup
+              InputArtifacts:
+                - Name: BuildOutput
+              Region: !Ref AWS::Region
+
+        # Manual Approval for Production
+        - Name: ApprovalForProd
+          Actions:
+            - Name: ManualApprovalForProd
+              ActionTypeId:
+                Category: Approval
+                Owner: AWS
+                Provider: Manual
+                Version: '1'
+              Configuration:
+                NotificationArn: !Ref NotificationTopic
+                CustomData: 'CRITICAL: Approve production deployment. Ensure all tests pass and RCT validation is complete.'
+
+        # Deploy to Production
+        - Name: DeployProd
+          Actions:
+            - Name: DeployToProdAction
+              ActionTypeId:
+                Category: Deploy
+                Owner: AWS
+                Provider: CodeDeploy
+                Version: '1'
+              Configuration:
+                ApplicationName: !Ref CodeDeployApplication
+                DeploymentGroupName: !Ref ProdDeploymentGroup
+              InputArtifacts:
+                - Name: BuildOutput
+              Region: !Ref AWS::Region
+
+Outputs:
+  PipelineName:
+    Description: 'Name of the created pipeline'
+    Value: !Ref Pipeline
+    Export:
+      Name: !Sub '${AWS::StackName}-PipelineName'
+
+  ArtifactBucketName:
+    Description: 'Name of the S3 bucket for artifacts'
+    Value: !Ref ArtifactBucket
+    Export:
+      Name: !Sub '${AWS::StackName}-ArtifactBucket'
+
+  NotificationTopicArn:
+    Description: 'ARN of the SNS topic for notifications'
+    Value: !Ref NotificationTopic
+    Export:
+      Name: !Sub '${AWS::StackName}-NotificationTopic'

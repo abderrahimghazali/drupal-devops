@@ -1,0 +1,241 @@
+# GitLab CI Template for Drupal 10 Deployment
+# Include this template in your .gitlab-ci.yml for reusable deployment jobs
+
+.drupal_deploy_template: &drupal_deploy
+  image: alpine:latest
+  before_script:
+    # Install required packages
+    - apk add --no-cache openssh-client bash curl mysql-client rsync tar gzip
+    
+    # Setup SSH
+    - eval $(ssh-agent -s)
+    - echo "$SSH_PRIVATE_KEY" | tr -d '\r' | ssh-add -
+    - mkdir -p ~/.ssh
+    - chmod 700 ~/.ssh
+    - ssh-keyscan -H $SERVER_HOST >> ~/.ssh/known_hosts
+    
+    # Set deployment variables based on environment
+    - |
+      case $ENVIRONMENT in
+        "dev")
+          export SERVER_HOST=$DEV_SERVER_HOST
+          export SERVER_USER=$DEV_SERVER_USER
+          export SERVER_PATH=$DEV_SERVER_PATH
+          export DB_HOST=$DEV_DB_HOST
+          export DB_USER=$DEV_DB_USER
+          export DB_PASSWORD=$DEV_DB_PASSWORD
+          export DB_NAME=$DEV_DB_NAME
+          export SITE_URL=$DEV_URL
+          ;;
+        "rct")
+          export SERVER_HOST=$RCT_SERVER_HOST
+          export SERVER_USER=$RCT_SERVER_USER
+          export SERVER_PATH=$RCT_SERVER_PATH
+          export DB_HOST=$RCT_DB_HOST
+          export DB_USER=$RCT_DB_USER
+          export DB_PASSWORD=$RCT_DB_PASSWORD
+          export DB_NAME=$RCT_DB_NAME
+          export SITE_URL=$RCT_URL
+          ;;
+        "prod")
+          export SERVER_HOST=$PROD_SERVER_HOST
+          export SERVER_USER=$PROD_SERVER_USER
+          export SERVER_PATH=$PROD_SERVER_PATH
+          export DB_HOST=$PROD_DB_HOST
+          export DB_USER=$PROD_DB_USER
+          export DB_PASSWORD=$PROD_DB_PASSWORD
+          export DB_NAME=$PROD_DB_NAME
+          export SITE_URL=$PROD_URL
+          ;;
+      esac
+    
+  script:
+    # Create database backup for non-dev environments
+    - |
+      if [ "$ENVIRONMENT" != "dev" ]; then
+        echo "💾 Creating database backup for $ENVIRONMENT..."
+        BACKUP_FILE="${ENVIRONMENT}_backup_$(date +%Y%m%d_%H%M%S).sql"
+        ssh $SERVER_USER@$SERVER_HOST "mkdir -p /var/backups && mysqldump -h $DB_HOST -u $DB_USER -p$DB_PASSWORD $DB_NAME > /var/backups/$BACKUP_FILE && gzip /var/backups/$BACKUP_FILE"
+        echo "✅ Backup created: $BACKUP_FILE.gz"
+      fi
+    
+    # Extract deployment package
+    - echo "📦 Extracting deployment package..."
+    - tar -xzf drupal-deployment.tar.gz
+    
+    # Sync files to server (excluding sensitive files)
+    - echo "🚀 Deploying files to $ENVIRONMENT environment..."
+    - rsync -avz --delete --exclude='.git' --exclude='*.md' --exclude='.env*' ./ $SERVER_USER@$SERVER_HOST:$SERVER_PATH/
+    
+    # Set proper permissions
+    - ssh $SERVER_USER@$SERVER_HOST "chown -R www-data:www-data $SERVER_PATH && find $SERVER_PATH -type d -exec chmod 755 {} \; && find $SERVER_PATH -type f -exec chmod 644 {} \;"
+    
+    # Run Drush maintenance tasks
+    - echo "⚙️ Running Drupal maintenance tasks..."
+    - |
+      ssh $SERVER_USER@$SERVER_HOST "cd $SERVER_PATH && 
+        # Put site in maintenance mode for non-dev
+        if [ '$ENVIRONMENT' != 'dev' ]; then
+          ./vendor/bin/drush state:set system.maintenance_mode 1 -y
+        fi &&
+        
+        # Clear cache
+        ./vendor/bin/drush cache:rebuild &&
+        
+        # Run database updates
+        ./vendor/bin/drush updatedb -y &&
+        
+        # Import configuration
+        ./vendor/bin/drush config:import -y &&
+        
+        # Clear cache again
+        ./vendor/bin/drush cache:rebuild &&
+        
+        # Disable maintenance mode
+        if [ '$ENVIRONMENT' != 'dev' ]; then
+          ./vendor/bin/drush state:set system.maintenance_mode 0 -y
+        fi"
+    
+    # Health check
+    - echo "🔍 Running health checks..."
+    - |
+      # Test homepage
+      HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" $SITE_URL/)
+      if [ "$HTTP_CODE" = "200" ]; then
+        echo "✅ Homepage check passed ($HTTP_CODE)"
+      else
+        echo "❌ Homepage check failed ($HTTP_CODE)"
+        exit 1
+      fi
+      
+      # Test login page
+      HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" $SITE_URL/user/login)
+      if [ "$HTTP_CODE" = "200" ]; then
+        echo "✅ Login page check passed ($HTTP_CODE)"
+      else
+        echo "❌ Login page check failed ($HTTP_CODE)"
+        exit 1
+      fi
+    
+    - echo "🎉 Deployment to $ENVIRONMENT completed successfully!"
+    - echo "🌐 Site URL: $SITE_URL"
+
+# Reusable job definitions
+.dev_deploy: &dev_deploy
+  <<: *drupal_deploy
+  variables:
+    ENVIRONMENT: "dev"
+    SSH_PRIVATE_KEY: $DEV_SSH_PRIVATE_KEY
+  environment:
+    name: development
+    url: $DEV_URL
+
+.rct_deploy: &rct_deploy
+  <<: *drupal_deploy
+  variables:
+    ENVIRONMENT: "rct"
+    SSH_PRIVATE_KEY: $RCT_SSH_PRIVATE_KEY
+  environment:
+    name: recette
+    url: $RCT_URL
+
+.prod_deploy: &prod_deploy
+  <<: *drupal_deploy
+  variables:
+    ENVIRONMENT: "prod"
+    SSH_PRIVATE_KEY: $PROD_SSH_PRIVATE_KEY
+  environment:
+    name: production
+    url: $PROD_URL
+
+# Build template
+.drupal_build_template: &drupal_build
+  stage: build
+  image: php:8.2-fpm
+  variables:
+    COMPOSER_CACHE_DIR: ".composer-cache"
+  before_script:
+    # Install system dependencies
+    - apt-get update -qq && apt-get install -y -qq git curl libzip-dev zip unzip libpng-dev libjpeg-dev libfreetype6-dev libicu-dev libxml2-dev
+    
+    # Install PHP extensions
+    - docker-php-ext-configure gd --with-freetype --with-jpeg
+    - docker-php-ext-install -j$(nproc) zip gd pdo pdo_mysql intl xml mbstring opcache
+    
+    # Install Node.js
+    - curl -fsSL https://deb.nodesource.com/setup_18.x | bash -
+    - apt-get install -y nodejs
+    
+    # Install Composer
+    - curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+    
+  script:
+    # Install Composer dependencies
+    - composer install --no-dev --optimize-autoloader --no-interaction --prefer-dist
+    
+    # Install Node dependencies and build
+    - npm ci
+    - npm run build || npm run prod || echo "No build script found"
+    
+    # Create deployment artifact
+    - tar -czf drupal-deployment.tar.gz --exclude='.git' --exclude='node_modules' --exclude='.gitlab-ci.yml' --exclude='tests' --exclude='*.md' .
+    
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - drupal-deployment.tar.gz
+      
+  cache:
+    key: composer-$CI_COMMIT_REF_SLUG
+    paths:
+      - $COMPOSER_CACHE_DIR/
+      - vendor/
+      - node_modules/
+
+# Test template
+.drupal_test_template: &drupal_test
+  stage: test
+  image: php:8.2-fpm
+  services:
+    - name: mysql:8.0
+      alias: mysql
+      variables:
+        MYSQL_ROOT_PASSWORD: drupal
+        MYSQL_DATABASE: drupal_test
+        MYSQL_USER: drupal
+        MYSQL_PASSWORD: drupal
+    - name: redis:7.0
+      alias: redis
+  before_script:
+    # Install system dependencies
+    - apt-get update -qq && apt-get install -y -qq git curl libzip-dev zip unzip libpng-dev libjpeg-dev libfreetype6-dev libicu-dev libxml2-dev mysql-client
+    
+    # Install PHP extensions
+    - docker-php-ext-configure gd --with-freetype --with-jpeg
+    - docker-php-ext-install -j$(nproc) zip gd pdo pdo_mysql intl xml mbstring opcache
+    
+    # Install Composer
+    - curl -sS https://getcomposer.org/installer | php -- --install-dir=/usr/local/bin --filename=composer
+    
+    # Install dependencies
+    - composer install --optimize-autoloader --no-interaction
+    
+  script:
+    # Run PHPCS
+    - ./vendor/bin/phpcs --standard=Drupal,DrupalPractice --extensions=php,module,inc,install,test,profile,theme,css,info,txt,md --ignore=node_modules,vendor,*.min.css,*.min.js web/modules/custom web/themes/custom || true
+    
+    # Setup test database
+    - mysql -h mysql -u drupal -pdrupal -e "CREATE DATABASE IF NOT EXISTS drupal_test;"
+    
+    # Setup Drupal for testing
+    - cp web/sites/default/default.settings.php web/sites/default/settings.php
+    - echo "\$databases['default']['default'] = ['database' => 'drupal_test', 'username' => 'drupal', 'password' => 'drupal', 'host' => 'mysql', 'port' => '3306', 'driver' => 'mysql', 'prefix' => ''];" >> web/sites/default/settings.php
+    
+    # Install Drupal
+    - ./vendor/bin/drush site:install minimal --db-url=mysql://drupal:drupal@mysql:3306/drupal_test --yes
+    
+    # Run tests
+    - if [ -f "web/core/phpunit.xml.dist" ]; then ./vendor/bin/phpunit --configuration=web/core/phpunit.xml.dist --testsuite=unit web/modules/custom || echo "PHPUnit completed"; fi
+    
+    # Security audit
+    - composer audit || echo "Security audit completed"

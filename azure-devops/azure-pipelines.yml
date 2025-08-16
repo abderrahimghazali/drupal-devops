@@ -1,0 +1,2 @@
+# Azure DevOps Pipeline for Drupal 10
+# Multi-stage pipeline with build, test, and deploy to dev/rct/prod environments
